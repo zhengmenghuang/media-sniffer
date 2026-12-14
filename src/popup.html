@@ -156,11 +156,24 @@
       transition: all .15s;
     }
     .btn-only-active:hover { border-color: var(--green); color: var(--green); }
+    .btn-pick:hover { border-color: var(--accent); color: var(--accent); }
     .btn-only-active.active {
       background: rgba(62,207,110,.16);
       border-color: var(--green);
       color: var(--green);
       font-weight: 600;
+    }
+
+    /* 用户显式指定（右键 / 框选） */
+    .active-badge.pinned {
+      background: rgba(91,110,245,.18);
+      border: 1px solid rgba(91,110,245,.55);
+      color: #8b98ff;
+      font-weight: 600;
+    }
+    .item.is-pinned {
+      background: linear-gradient(90deg, rgba(91,110,245,.14), transparent 60%);
+      box-shadow: inset 2px 0 0 var(--accent);
     }
 
     /* ---- 播放上下文面板 ---- */
@@ -576,7 +589,8 @@
 
 <div class="search-bar">
   <input type="text" id="search-input" placeholder="🔍 搜索资源 URL 或文件名..." />
-  <button class="btn-only-active" id="btn-only-active" title="只显示正在播放 / 最近活跃的资源">🔥 只看播放中</button>
+  <button class="btn-only-active btn-pick" id="btn-pick" title="在页面上框选要下载的视频 / 音频 / 图片（也可直接在元素上右键）">🎯 框选</button>
+  <button class="btn-only-active" id="btn-only-active" title="只显示正在播放 / 最近活跃的资源">🔥 播放中</button>
 </div>
 
 <div class="pb-panel" id="pb-panel">
@@ -631,7 +645,7 @@
 
 <div class="footer">
   <span id="status-text">等待嗅探...</span>
-  <span>Media Sniffer v1.4.0</span>
+  <span>Media Sniffer v1.5.0</span>
 </div>
 
 <div id="toast"></div>

@@ -148,6 +148,50 @@ function setPlaybackState(tabId, frameId, state) {
   playbackFrames.get(tabId).set(frameId, state);
 }
 
+// ================= 用户显式指定（右键菜单 / 框选） =================
+// 打分是"猜"，右键是"问"。用户点名的那个资源，置信度高于任何启发式信号，
+// 所以在打分体系里给它一个压倒性的权重，而不是另起一条渲染链路。
+
+const PIN_TTL_MS = 5 * 60 * 1000;
+const pins = new Map(); // tabId -> { url, ts, source, label }
+
+function setPin(tabId, url, source, label) {
+  if (!tabId || tabId < 0 || !url) return null;
+  const pin = { url, ts: Date.now(), source: source || 'context', label: label || '' };
+  pins.set(tabId, pin);
+  return pin;
+}
+
+function getPin(tabId) {
+  const pin = pins.get(tabId);
+  if (!pin) return null;
+  if (Date.now() - pin.ts > PIN_TTL_MS) {
+    pins.delete(tabId);
+    return null;
+  }
+  return pin;
+}
+
+function clearPin(tabId) {
+  pins.delete(tabId);
+}
+
+/**
+ * 宽松匹配：媒体 URL 常有签名 query，用户拿到的是带参完整地址，
+ * 网络层存的可能已被 mergeResource 换成长度更全的另一条，用前缀双向兜住。
+ */
+function matchesPin(itemUrl, pin) {
+  if (!itemUrl || !pin || !pin.url) return false;
+  if (itemUrl === pin.url) return true;
+  if (pin.url.length >= 24 && itemUrl.startsWith(pin.url)) return true;
+  if (itemUrl.length >= 24 && pin.url.startsWith(itemUrl)) return true;
+  return false;
+}
+
+function isPinned(item, pin) {
+  return matchesPin(item.url, pin);
+}
+
 /**
  * 合并同一 tab 内所有 frame 的播放状态，取"最像主角"的那一个
  * （iframe 播放器场景：主文档和 iframe 各报一份，取分高的）
@@ -196,12 +240,14 @@ function getActivityBucket(item, pb, now) {
 /**
  * 核心：给资源打分。分越高越可能是"你正在看的那一个"
  */
-function scoreResource(item, pb, now) {
+function scoreResource(item, pb, now, pin) {
   const playing = isPlaybackFresh(pb);
   const srcs = (pb && pb.srcs) || [];
   const age = now - (item.lastSeen || item.timestamp || 0);
   let score = 0;
 
+  // 0) 用户显式指定：右键点过 / 框选过的那一条，直接压过一切启发式信号
+  if (pin && isPinned(item, pin)) score += 2000;
   // 1) DOM 精确命中：正在播放的 <video> 的 currentSrc / src
   if (srcs.length && srcs.some(s => s && (s === item.url || item.url.startsWith(s)))) {
     score += 1000;
@@ -231,13 +277,15 @@ function scoreResource(item, pb, now) {
   return Math.round(score);
 }
 
-function decorateOne(item, pb, now) {
+function decorateOne(item, pb, now, pin) {
   const t = now || Date.now();
   const preload = !!(pb && pb.preloadSrcs && pb.preloadSrcs.some(u => u === item.url));
+  const pinned = isPinned(item, pin);
   return {
     ...item,
     preload,
-    score: scoreResource(item, pb, t),
+    pinned,
+    score: scoreResource(item, pb, t, pin),
     bucket: getActivityBucket(item, pb, t),
     ageSec: Math.max(0, Math.round((t - (item.lastSeen || item.timestamp || 0)) / 1000)),
   };
@@ -245,9 +293,10 @@ function decorateOne(item, pb, now) {
 
 function decorateAll(tabId, items) {
   const pb = getPlayback(tabId);
+  const pin = getPin(tabId);
   const now = Date.now();
   return items
-    .map(item => decorateOne(item, pb, now))
+    .map(item => decorateOne(item, pb, now, pin))
     .sort((a, b) => (b.score - a.score) || ((b.size || 0) - (a.size || 0)));
 }
 
@@ -258,6 +307,7 @@ function getActiveStream(tabId) {
   const map = resourceStore.get(tabId);
   if (!map) return null;
   const pb = getPlayback(tabId);
+  const pin = getPin(tabId);
   const now = Date.now();
   const playing = isPlaybackFresh(pb);
   let best = null;
@@ -267,7 +317,7 @@ function getActiveStream(tabId) {
     if (item.type !== 'video' && item.type !== 'audio' && item.type !== 'm3u8') continue;
     const bucket = getActivityBucket(item, pb, now);
     if (bucket === 'hot') hotCount++;
-    const score = scoreResource(item, pb, now);
+    const score = scoreResource(item, pb, now, pin);
     if (!best || score > best.score) {
       best = {
         url: item.url,
@@ -277,6 +327,7 @@ function getActiveStream(tabId) {
         mimeType: item.mimeType || '',
         score,
         bucket,
+        pinned: isPinned(item, pin),
         hits: item.hits || 1,
         ageSec: Math.max(0, Math.round((now - (item.lastSeen || item.timestamp || 0)) / 1000)),
         blob: isBlobUrl(item.url),
@@ -307,6 +358,7 @@ function pruneTab(tabResources) {
 function broadcastPlayback(tabId) {
   const pb = getPlayback(tabId);
   const active = getActiveStream(tabId);
+  const pin = getPin(tabId);
   chrome.runtime.sendMessage({
     action: 'PLAYBACK_UPDATE',
     tabId,
@@ -322,6 +374,7 @@ function broadcastPlayback(tabId) {
     },
     stream: active ? active.best : null,
     hotCount: active ? active.hotCount : 0,
+    pin: pin ? { url: pin.url, source: pin.source, label: pin.label } : null,
   }).catch(() => {});
 }
 
@@ -424,6 +477,7 @@ function saveResource(tabId, url, type, mimeType, size) {
   const key = getResourceKey(url, type);
   const now = Date.now();
   const pb = getPlayback(tabId);
+  const pin = getPin(tabId);
   const playing = isPlaybackFresh(pb);
 
   const existing = tabResources.get(key);
@@ -442,7 +496,7 @@ function saveResource(tabId, url, type, mimeType, size) {
       existing.playbackAt = now;
     }
     pushHit(existing, now);
-    chrome.runtime.sendMessage({ action: 'RESOURCE_UPDATED', tabId, item: decorateOne(existing, pb, now) }).catch(() => {});
+    chrome.runtime.sendMessage({ action: 'RESOURCE_UPDATED', tabId, item: decorateOne(existing, pb, now, pin) }).catch(() => {});
     return;
   }
 
@@ -467,7 +521,7 @@ function saveResource(tabId, url, type, mimeType, size) {
   pruneTab(tabResources);
 
   // 通知 popup（如果打开）
-  chrome.runtime.sendMessage({ action: 'NEW_RESOURCE', tabId, item: decorateOne(item, pb, now) }).catch(() => {});
+  chrome.runtime.sendMessage({ action: 'NEW_RESOURCE', tabId, item: decorateOne(item, pb, now, pin) }).catch(() => {});
 }
 
 // ======= 监听 webRequest =======
@@ -523,6 +577,32 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
+  // 框选模式（picker）选中的元素：锁定为当前 tab 的目标资源
+  if (message.action === 'PICKED_TARGET' && sender.tab) {
+    handlePickedTarget(sender.tab.id, sender.frameId ?? 0, message.target || {}).catch(() => {});
+    sendResponse?.({ ok: true });
+    return false;
+  }
+
+  // popup 的「🎯 框选」按钮：向所有 frame 转发，覆盖 iframe 内播放器
+  if (message.action === 'START_PICK_ALL') {
+    relayPickAll(message.tabId)
+      .then(delivered => sendResponse({ ok: delivered > 0, delivered }))
+      .catch(() => sendResponse({ ok: false, delivered: 0 }));
+    return true;
+  }
+
+  if (message.action === 'GET_PIN') {
+    const pin = getPin(message.tabId);
+    sendResponse({ pin });
+    return false;
+  }  if (message.action === 'CLEAR_PIN') {
+    clearPin(message.tabId);
+    broadcastPlayback(message.tabId);
+    sendResponse({ ok: true });
+    return false;
+  }
+
   if (message.action === 'DOM_RESOURCES' && sender.tab) {
     const tabId = sender.tab.id;
     for (const item of (message.resources || [])) {
@@ -550,6 +630,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const tabId = message.tabId;
     const pb = getPlayback(tabId);
     const active = getActiveStream(tabId);
+    const pin = getPin(tabId);
     sendResponse({
       playback: {
         playing: isPlaybackFresh(pb),
@@ -563,6 +644,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       },
       stream: active ? active.best : null,
       hotCount: active ? active.hotCount : 0,
+      pin: pin ? { url: pin.url, source: pin.source, label: pin.label } : null,
     });
     return false;
   }
@@ -1102,10 +1184,226 @@ async function ytTryDubs(task, formatCode) {
   });
 }
 
+// ================= 右键菜单 / 框选：把"我点的是哪个"变成显式信号 =================
+// 分值排序终究是启发式猜测，用户点名是最强信号。菜单项只做两件事：
+//   1) 写进 pins，让这条资源在打分体系里直接置顶（popup 里显示 📌 已指定）
+//   2) 立刻执行一个动作（下载 / 复制），省掉"再开 popup 找一遍"
+
+const CONTEXT_MENU_CONTEXTS = ['page', 'video', 'audio', 'image', 'link', 'selection'];
+
+function buildContextMenus() {
+  chrome.contextMenus.removeAll(() => {
+    const ignore = () => void chrome.runtime.lastError;
+    // 只挂一个父菜单，避免每个页面右键都多出两条常驻项
+    chrome.contextMenus.create({
+      id: 'ms-root',
+      title: 'Media Sniffer',
+      contexts: CONTEXT_MENU_CONTEXTS,
+    }, ignore);
+    chrome.contextMenus.create({
+      id: 'ms-download',
+      parentId: 'ms-root',
+      title: '⬇ 下载此媒体',
+      contexts: CONTEXT_MENU_CONTEXTS,
+    }, ignore);
+    chrome.contextMenus.create({
+      id: 'ms-copy',
+      parentId: 'ms-root',
+      title: '📋 复制资源地址',
+      contexts: CONTEXT_MENU_CONTEXTS,
+    }, ignore);
+  });
+}
+
+chrome.runtime.onInstalled.addListener(buildContextMenus);
+chrome.runtime.onStartup.addListener(buildContextMenus);
+
+const badgeTimers = new Map();
+function flashBadge(tabId, text, color) {
+  try {
+    chrome.action.setBadgeBackgroundColor({ tabId, color: color || '#5b6ef5' });
+    chrome.action.setBadgeText({ tabId, text: text || '' });
+  } catch {}
+  clearTimeout(badgeTimers.get(tabId));
+  badgeTimers.set(tabId, setTimeout(() => {
+    badgeTimers.delete(tabId);
+    try { chrome.action.setBadgeText({ tabId, text: '' }); } catch {}
+  }, 2600));
+}
+
+/** 发给指定 frame；frame 不存在时退回主 frame */
+async function sendToFrame(tabId, frameId, message) {
+  if (Number.isInteger(frameId) && frameId >= 0) {
+    try {
+      return await chrome.tabs.sendMessage(tabId, message, { frameId });
+    } catch {}
+  }
+  try {
+    return await chrome.tabs.sendMessage(tabId, message);
+  } catch {
+    return null;
+  }
+}
+
+function shortUrl(url) {
+  const s = String(url || '');
+  const name = s.split('?')[0].split('#')[0].split('/').pop() || s;
+  return name.length > 40 ? `${name.slice(0, 40)}…` : name;
+}
+
+/**
+ * contextMenus.onClicked 的 info 里没有 DOM 元素，只有 srcUrl（且是 src 属性值）。
+ * 真正准确的元素要靠 content script 在 capture 阶段缓存，这里按 frameId 回问。
+ */
+async function queryContextTarget(tabId, frameId) {
+  const resp = await sendToFrame(tabId, frameId, { action: 'GET_CONTEXT_TARGET' });
+  if (resp?.ok && resp.target && (resp.target.url || resp.target.blob)) return resp.target;
+  return null;
+}
+
+/**
+ * 右键下载先走扩展下载 API：直链最稳，用户能立刻在下载栏看到进度。
+ * 只有它在回调里立刻报错时才退到页面内注入下载（借页面的 Referer/Cookie 过防盗链）。
+ */
+function downloadFromContext(tabId, url, filename) {
+  const finalFilename = ensureExtension(filename, url, '', '');
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    const fallback = (reason) => {
+      handleInjectedDownload('INJECT_DOWNLOAD', tabId, url, filename)
+        .then(r => finish(r?.ok ? { ok: true, via: 'inject' } : { ok: false, error: r?.error || reason }))
+        .catch(e => finish({ ok: false, error: e?.message || reason }));
+    };
+    try {
+      chrome.downloads.download({ url, filename: finalFilename, saveAs: false }, (downloadId) => {
+        const err = chrome.runtime.lastError?.message;
+        if (err) {
+          fallback(err);
+          return;
+        }
+        finish({ ok: true, downloadId, via: 'api' });
+      });
+    } catch (e) {
+      fallback(e.message);
+    }
+  });
+}
+
+async function copyViaContent(tabId, frameId, text) {
+  const resp = await sendToFrame(tabId, frameId, { action: 'COPY_TEXT', text });
+  return resp || { ok: false };
+}
+
+/** 解析"用户点名的这个东西" → 一个可下载的地址；MSE/blob 播放器退化为活跃流 */
+function resolveTargetUrl(tabId, target) {
+  let url = target?.url || '';
+  let note = '';
+  if (!url && target?.blob) {
+    const active = getActiveStream(tabId);
+    if (active?.best?.url) {
+      url = active.best.url;
+      note = 'blob 播放器，已改为当前活跃流';
+    }
+  }
+  return { url, note };
+}
+
+async function handleContextAction(info, tab) {
+  const tabId = tab.id;
+  const frameId = Number.isInteger(info.frameId) ? info.frameId : 0;
+  const target = await queryContextTarget(tabId, frameId);
+
+  let { url, note } = resolveTargetUrl(tabId, target);
+
+  // 兜底：Chrome 自带的上下文地址
+  if (!url && info.srcUrl && /^https?:/i.test(info.srcUrl)) url = info.srcUrl;
+  if (!url && info.linkUrl && /\.(mp4|webm|mkv|flv|mov|m3u8|mp3|m4a|aac|ogg|flac|wav)(\?|#|$)/i.test(info.linkUrl)) {
+    url = info.linkUrl;
+  }
+
+  if (!url) {
+    flashBadge(tabId, '?', '#e5484d');
+    sendToFrame(tabId, frameId, { action: 'SHOW_TOAST', text: '这里没有找到可下载的媒体资源' });
+    return;
+  }
+
+  setPin(tabId, url, 'context', target?.tag || '');
+  broadcastPlayback(tabId);
+
+  // m3u8 下下来只是一个文本列表，复制给 ffmpeg 才有意义
+  const isM3u8 = /\.m3u8(\?|#|$)/i.test(url);
+
+  if (info.menuItemId === 'ms-copy' || isM3u8) {
+    const copied = await copyViaContent(tabId, frameId, url);
+    flashBadge(tabId, copied?.ok ? '📋' : '!', copied?.ok ? '#5b6ef5' : '#e5484d');
+    sendToFrame(tabId, frameId, {
+      action: 'SHOW_TOAST',
+      text: copied?.ok
+        ? (isM3u8 ? 'M3U8 流地址已复制，建议用 ffmpeg 下载' : `已复制资源地址${note ? `（${note}）` : ''}`)
+        : '复制失败：剪贴板不可用',
+    });
+    return;
+  }
+
+  const filename = target?.filenameHint || getFilename(url);
+  const result = await downloadFromContext(tabId, url, filename);
+  flashBadge(tabId, result?.ok ? '✓' : '!', result?.ok ? '#3ecf6e' : '#e5484d');
+  sendToFrame(tabId, frameId, {
+    action: 'SHOW_TOAST',
+    text: result?.ok
+      ? `开始下载${note ? `（${note}）` : ''}`
+      : `下载失败：${result?.error || '未知错误'}`,
+  });
+}
+
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (!tab?.id || !String(info.menuItemId).startsWith('ms-')) return;
+  handleContextAction(info, tab).catch(() => {});
+});
+
+/** 框选模式选中的元素：只做锁定，动作交给用户在 popup 里点 */
+async function handlePickedTarget(tabId, frameId, target) {
+  const { url, note } = resolveTargetUrl(tabId, target);
+  if (!url) {
+    flashBadge(tabId, '?', '#e5484d');
+    sendToFrame(tabId, frameId, { action: 'SHOW_TOAST', text: '选中的元素没有可下载的直链' });
+    return;
+  }
+  setPin(tabId, url, 'picker', target?.tag || '');
+  broadcastPlayback(tabId);
+  flashBadge(tabId, '📌', '#5b6ef5');
+  sendToFrame(tabId, frameId, {
+    action: 'SHOW_TOAST',
+    text: note ? `${note}：${shortUrl(url)}` : `已锁定 ${shortUrl(url)}`,
+  });
+}
+
+/** 框选入队：视频可能藏在跨域 iframe 的播放器里，所以向所有 frame 一起转发 */
+async function relayPickAll(tabId) {
+  let frames = [{ frameId: 0 }];
+  try {
+    const all = await chrome.webNavigation.getAllFrames({ tabId });
+    if (Array.isArray(all) && all.length) frames = all;
+  } catch {}
+  let delivered = 0;
+  await Promise.all(frames.map(frame =>
+    chrome.tabs.sendMessage(tabId, { action: 'START_PICK' }, { frameId: frame.frameId })
+      .then(() => { delivered++; })
+      .catch(() => {})
+  ));
+  return delivered;
+}
+
 // ======= 标签关闭时清理 =======
 chrome.tabs.onRemoved.addListener((tabId) => {
   resourceStore.delete(tabId);
   playbackFrames.delete(tabId);
+  clearPin(tabId);
 });
 
 // ======= 标签导航时清理旧资源 =======
@@ -1113,6 +1411,7 @@ chrome.webNavigation?.onCommitted?.addListener((details) => {
   if (details.frameId === 0) {
     resourceStore.delete(details.tabId);
     playbackFrames.delete(details.tabId);
+    clearPin(details.tabId);
   }
 });
 

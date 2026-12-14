@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Media Sniffer",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "嗅探并下载当前页面的视频、音频、图片及 M3U8 资源",
   "permissions": [
     "webRequest",
@@ -9,7 +9,8 @@
     "storage",
     "tabs",
     "webNavigation",
-    "scripting"
+    "scripting",
+    "contextMenus"
   ],
   "host_permissions": [
     "<all_urls>"

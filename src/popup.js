@@ -122,6 +122,7 @@ const pbDownload = document.getElementById('pb-download');
 const pbInject = document.getElementById('pb-inject');
 const pbCopy = document.getElementById('pb-copy');
 const onlyActiveBtn = document.getElementById('btn-only-active');
+const pickBtn = document.getElementById('btn-pick');
 
 if (isStandaloneWindow) {
   document.body.classList.add('standalone');
@@ -146,8 +147,9 @@ function formatSize(bytes) {
 }
 
 // ======= 渲染资源列表 =======
-/** 是否是"当前播放目标"（DOM 精确命中 或 播放中仍在新请求，且不是预加载） */
+/** 是否是"当前播放目标"（用户指定 > DOM 精确命中 > 播放中仍在新请求，且不是预加载） */
 function isTargetItem(item) {
+  if (item.pinned) return true;
   if (item.preload) return false;
   return item.bucket === 'hot' || (item.score || 0) >= 900;
 }
@@ -162,8 +164,10 @@ function renderList() {
       return (item.url || '').toLowerCase().includes(q) || (item.filename || '').toLowerCase().includes(q);
     }
     return true;
-  // 排序：活跃度分 > 体积（活跃分已包含"是否正在播放"的权重）
-  }).sort((a, b) => (b.score || 0) - (a.score || 0) || (b.size || 0) - (a.size || 0));
+  // 排序：用户指定 > 活跃度分 > 体积（活跃分已包含"是否正在播放"的权重）
+  }).sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0)
+    || (b.score || 0) - (a.score || 0)
+    || (b.size || 0) - (a.size || 0));
 
   // 更新 badge
   totalBadge.textContent = allResources.length;
@@ -204,7 +208,9 @@ function renderList() {
 
 function createResourceItemElement(item) {
   const row = document.createElement('div');
-  row.className = 'item' + (item.bucket === 'hot' ? ' is-hot' : '');
+  row.className = 'item'
+    + (item.pinned ? ' is-pinned' : '')
+    + (item.bucket === 'hot' ? ' is-hot' : '');
   if (item.key) row.dataset.key = item.key;
 
   const typeIcon = document.createElement('div');
@@ -255,11 +261,14 @@ function createResourceItemElement(item) {
   return row;
 }
 
-/** 活跃度徽标：🔥 播放中 / ⏳ 预加载 / ⏱ 最近活跃 */
+/** 活跃度徽标：📌 已指定 / 🔥 播放中 / ⏳ 预加载 / ⏱ 最近活跃 */
 function createActivityBadge(item) {
   let cls = '';
   let label = '';
-  if (item.preload) {
+  if (item.pinned) {
+    cls = 'pinned';
+    label = '📌 已指定';
+  } else if (item.preload) {
     cls = 'preload';
     label = '⏳ 预加载';
   } else if (item.bucket === 'hot') {
@@ -376,7 +385,7 @@ function computeRenderSig() {
   ].join('#');
   // 只对前 400 条（已按分数排序）做签名，避免几千条时每 1.5s 全量比较
   const tail = allResources.slice(0, 400)
-    .map(r => `${r.key}|${r.bucket}|${Math.round((r.score || 0) / 50)}|${r.size || 0}`)
+    .map(r => `${r.key}|${r.bucket}|${r.pinned ? 1 : 0}|${Math.round((r.score || 0) / 50)}|${r.size || 0}`)
     .join(',');
   return `${head}#${tail}`;
 }
@@ -616,6 +625,29 @@ onlyActiveBtn.addEventListener('click', () => {
   onlyActive = !onlyActive;
   onlyActiveBtn.classList.toggle('active', onlyActive);
   scheduleRender(true);
+});
+
+// ======= 框选目标（picker） =======
+pickBtn.addEventListener('click', async () => {
+  if (!currentTabId) return;
+  pickBtn.disabled = true;
+  try {
+    const result = await chrome.runtime.sendMessage({ action: 'START_PICK_ALL', tabId: currentTabId });
+    if (!result?.ok) {
+      showToast('页面尚未注入脚本，刷新页面后重试', 2600);
+      return;
+    }
+    // 弹窗会挡住页面，框选前必须让出屏幕；独立窗口本来就不遮挡，保持打开好看结果
+    if (isStandaloneWindow) {
+      showToast('🎯 已进入框选模式，去页面上点选', 2600);
+    } else {
+      window.close();
+    }
+  } catch (err) {
+    showToast(`框选启动失败：${err?.message || '未知错误'}`, 2400);
+  } finally {
+    pickBtn.disabled = false;
+  }
 });
 
 // ======= 播放面板操作 =======

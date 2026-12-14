@@ -144,6 +144,7 @@
     observer?.disconnect();
     clearTimeout(tryYouTubeSniff._timer);
     clearTimeout(playbackTimer);
+    stopPicker();
   }
 
   function reportResources(resources) {
@@ -318,6 +319,258 @@
       document.addEventListener(evt, () => reportPlayback(true), true);
     });
 
+  // ============= 右键 / 框选：把"我点的是哪个"变成显式信号 =============
+  // 打分是启发式猜测，用户点名的元素才是真相。这里只负责采集与上报：
+  //   1) contextmenu 捕获阶段记下最后命中的媒体元素（chrome 的 onClicked 拿不到 DOM 元素）
+  //   2) picker 模式：悬停高亮 + 点击锁定，处理元素被控制层/遮罩盖住的情况
+
+  const CONTEXT_TARGET_TTL_MS = 10000;
+  let lastContextTarget = null;
+  let picker = null;
+
+  function isMediaElement(el) {
+    const tag = el?.tagName?.toLowerCase();
+    return tag === 'video' || tag === 'audio' || tag === 'img' || tag === 'canvas';
+  }
+
+  /** 从右键目标向上找媒体元素（播放器控制层通常盖在 <video> 上面） */
+  function findMediaFrom(node) {
+    let el = node && node.nodeType === 1 ? node : node?.parentElement;
+    for (let depth = 0; el && depth < 10; depth++, el = el.parentElement) {
+      if (isMediaElement(el)) return el;
+    }
+    return null;
+  }
+
+  /** 坐标兜底：target 是透明遮罩时，用命中栈再找一遍 */
+  function findMediaAtPoint(x, y) {
+    if (typeof document.elementsFromPoint !== 'function') return null;
+    for (const el of document.elementsFromPoint(x, y)) {
+      if (isMediaElement(el)) return el;
+    }
+    return null;
+  }
+
+  function guessFilename(el, url) {
+    const attr = el.getAttribute?.('download') || el.getAttribute?.('title') || el.getAttribute?.('alt') || '';
+    const base = url ? String(url).split('?')[0].split('#')[0].split('/').pop() : '';
+    const name = (base && base.length > 2) ? base : attr;
+    return String(name || 'media').slice(0, 80);
+  }
+
+  function shortName(url) {
+    const name = String(url).split('?')[0].split('#')[0].split('/').pop() || String(url);
+    return name.length > 28 ? `${name.slice(0, 28)}…` : name;
+  }
+
+  function describeMediaElement(el) {
+    const tag = el.tagName.toLowerCase();
+    const srcs = tag === 'img'
+      ? [el.currentSrc, el.src, el.getAttribute('src')]
+      : collectSrcs(el);
+    const clean = uniqueList(srcs.filter(u => typeof u === 'string' && /^https?:\/\//.test(u)));
+    const blob = srcs.some(u => typeof u === 'string' && u.startsWith('blob:'));
+    const rect = el.getBoundingClientRect();
+
+    return {
+      tag,
+      mediaType: tag === 'img' ? 'image' : (tag === 'audio' ? 'audio' : 'video'),
+      url: clean[0] || '',
+      srcs: clean.slice(0, 5),
+      blob,
+      playing: (tag === 'video' || tag === 'audio') ? (!el.paused && el.readyState >= 2) : false,
+      box: `${Math.round(rect.width)}×${Math.round(rect.height)}`,
+      filenameHint: guessFilename(el, clean[0] || ''),
+    };
+  }
+
+  document.addEventListener('contextmenu', (event) => {
+    if (picker) {
+      // 框选态下右键 = 取消，顺手压掉浏览器菜单
+      event.preventDefault();
+      stopPicker();
+      return;
+    }
+    const el = findMediaFrom(event.target) || findMediaAtPoint(event.clientX, event.clientY);
+    if (!el) {
+      lastContextTarget = { at: Date.now(), url: '' };
+      return;
+    }
+    lastContextTarget = { at: Date.now(), ...describeMediaElement(el) };
+  }, true);
+
+  // 页面内轻提示（右键动作在 popup 之外发生，需要就地给反馈）
+  let toastHost = null;
+  let toastTimer = 0;
+
+  function showPageToast(text) {
+    const root = document.body || document.documentElement;
+    if (!root || !text) return;
+    clearTimeout(toastTimer);
+    toastHost?.remove();
+
+    const host = document.createElement('div');
+    host.style.cssText = 'position:fixed;left:50%;bottom:44px;transform:translateX(-50%);z-index:2147483647;pointer-events:none;';
+    const shadow = host.attachShadow({ mode: 'open' });
+    shadow.innerHTML = `<style>
+      .t{background:rgba(16,18,26,.95);color:#e6e9f0;font:500 12px/1.6 system-ui,-apple-system,sans-serif;
+         padding:8px 16px;border-radius:999px;border:1px solid rgba(91,110,245,.55);
+         box-shadow:0 6px 24px rgba(0,0,0,.5);max-width:70vw;opacity:0;transform:translateY(6px);
+         transition:opacity .18s ease,transform .18s ease;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+      .t.in{opacity:1;transform:translateY(0)}
+    </style><div class="t"></div>`;
+    root.appendChild(host);
+    toastHost = host;
+
+    const box = shadow.querySelector('.t');
+    box.textContent = text;
+    void box.offsetWidth;
+    box.classList.add('in');
+
+    toastTimer = setTimeout(() => {
+      box.classList.remove('in');
+      setTimeout(() => {
+        host.remove();
+        if (toastHost === host) toastHost = null;
+      }, 220);
+    }, 2200);
+  }
+
+  const PICKER_STYLE = `
+    .box{position:fixed;pointer-events:none;border:2px solid #5b6ef5;border-radius:4px;
+         background:rgba(91,110,245,.16);box-shadow:0 0 0 1px rgba(0,0,0,.45),0 0 24px rgba(91,110,245,.6)}
+    .tag{position:fixed;pointer-events:none;transform:translateY(-100%);
+         background:#5b6ef5;color:#fff;font:600 11px/1.5 ui-monospace,Consolas,monospace;
+         padding:2px 8px;border-radius:4px 4px 4px 0;white-space:nowrap;max-width:76vw;
+         overflow:hidden;text-overflow:ellipsis}
+    .hint{position:fixed;left:50%;top:16px;transform:translateX(-50%);pointer-events:none;
+          background:rgba(16,18,26,.94);color:#e6e9f0;font:500 12px/1.6 system-ui,sans-serif;
+          padding:7px 15px;border-radius:999px;border:1px solid rgba(91,110,245,.6);
+          box-shadow:0 6px 24px rgba(0,0,0,.5);white-space:nowrap}
+    .hint b{color:#8b98ff}
+  `;
+
+  function startPicker() {
+    if (picker) return;
+    const root = document.documentElement || document.body;
+    if (!root) return;
+
+    const host = document.createElement('div');
+    host.style.cssText = 'position:fixed;inset:0;z-index:2147483647;pointer-events:none;';
+    const shadow = host.attachShadow({ mode: 'open' });
+    shadow.innerHTML = `<style>${PICKER_STYLE}</style>
+      <div class="hint">点击要下载的<b>视频 / 音频 / 图片</b> · Esc 取消</div>
+      <div class="box" hidden></div>
+      <div class="tag" hidden></div>`;
+    const box = shadow.querySelector('.box');
+    const tag = shadow.querySelector('.tag');
+    root.appendChild(host);
+
+    const prevCursor = document.documentElement.style.cursor;
+    document.documentElement.style.cursor = 'crosshair';
+
+    const highlight = (el) => {
+      if (!el) {
+        box.hidden = true;
+        tag.hidden = true;
+        return;
+      }
+      const rect = el.getBoundingClientRect();
+      box.hidden = false;
+      box.style.left = `${rect.left}px`;
+      box.style.top = `${rect.top}px`;
+      box.style.width = `${rect.width}px`;
+      box.style.height = `${rect.height}px`;
+
+      const info = describeMediaElement(el);
+      tag.hidden = false;
+      tag.style.left = `${Math.max(0, rect.left)}px`;
+      tag.style.top = `${Math.max(16, rect.top)}px`;
+      const label = info.url ? shortName(info.url) : (info.blob ? 'blob（MSE 播放器）' : '无直链');
+      tag.textContent = `${info.tag} · ${info.box} · ${label}`;
+    };
+
+    const onMove = (e) => highlight(findMediaFrom(e.target) || findMediaAtPoint(e.clientX, e.clientY));
+
+    const onClick = (e) => {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      const el = findMediaFrom(e.target) || findMediaAtPoint(e.clientX, e.clientY);
+      const info = el ? describeMediaElement(el) : null;
+      stopPicker();
+      if (!info) {
+        showPageToast('没有选中媒体元素');
+        return;
+      }
+      try {
+        chrome.runtime.sendMessage({ action: 'PICKED_TARGET', target: info })
+          .catch(err => { if (isExtensionContextError(err)) disableContentScript(); });
+      } catch (err) {
+        if (isExtensionContextError(err)) disableContentScript();
+      }
+    };
+
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        stopPicker();
+      }
+    };
+
+    const onCtx = (e) => {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      stopPicker();
+    };
+
+    document.addEventListener('mousemove', onMove, true);
+    document.addEventListener('click', onClick, true);
+    document.addEventListener('keydown', onKey, true);
+    document.addEventListener('contextmenu', onCtx, true);
+
+    picker = {
+      stop: () => {
+        document.removeEventListener('mousemove', onMove, true);
+        document.removeEventListener('click', onClick, true);
+        document.removeEventListener('keydown', onKey, true);
+        document.removeEventListener('contextmenu', onCtx, true);
+        document.documentElement.style.cursor = prevCursor;
+        host.remove();
+      },
+    };
+  }
+
+  function stopPicker() {
+    const current = picker;
+    picker = null;
+    current?.stop();
+  }
+
+  async function copyText(text) {
+    if (!text) return { ok: false, error: '空内容' };
+    try {
+      await navigator.clipboard.writeText(text);
+      return { ok: true };
+    } catch {
+      // 页面无焦点 / 非安全上下文时 clipboard API 会被拒，退到选区复制
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;';
+        (document.body || document.documentElement).appendChild(ta);
+        ta.select();
+        ta.setSelectionRange(0, text.length);
+        const ok = document.execCommand('copy');
+        ta.remove();
+        return ok ? { ok: true } : { ok: false, error: '剪贴板被拒绝' };
+      } catch (e) {
+        return { ok: false, error: e.message };
+      }
+    }
+  }
+
   // ============= 注入式下载（绕过防盗链）==============
 
   function getDownloadRoot() {
@@ -428,8 +681,42 @@
   }
 
   // ============= 消息监听 =============
+  const HANDLED_ACTIONS = new Set([
+    'RESCAN_DOM', 'INJECT_DOWNLOAD', 'FETCH_BLOB_DOWNLOAD',
+    'GET_CONTEXT_TARGET', 'START_PICK', 'COPY_TEXT', 'SHOW_TOAST',
+  ]);
+
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    if (message.action !== 'RESCAN_DOM' && message.action !== 'INJECT_DOWNLOAD' && message.action !== 'FETCH_BLOB_DOWNLOAD') return false;
+    if (!HANDLED_ACTIONS.has(message.action)) return false;
+
+    if (message.action === 'GET_CONTEXT_TARGET') {
+      const target = lastContextTarget;
+      const fresh = !!target && (Date.now() - target.at) <= CONTEXT_TARGET_TTL_MS;
+      sendResponse({
+        ok: !!(fresh && (target.url || target.blob)),
+        target: fresh ? target : null,
+      });
+      return false;
+    }
+
+    if (message.action === 'START_PICK') {
+      startPicker();
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (message.action === 'COPY_TEXT') {
+      copyText(message.text || '')
+        .then(result => sendResponse(result))
+        .catch(err => sendResponse({ ok: false, error: err.message }));
+      return true;
+    }
+
+    if (message.action === 'SHOW_TOAST') {
+      showPageToast(message.text || '');
+      sendResponse({ ok: true });
+      return false;
+    }
 
     if (message.action === 'RESCAN_DOM') {
       const resources = scanDOM();
