@@ -121,11 +121,15 @@
 
     /* ---- Search ---- */
     .search-bar {
+      display: flex;
+      gap: 6px;
+      align-items: center;
       padding: 8px 14px 6px;
       border-bottom: 1px solid var(--border);
     }
     .search-bar input {
-      width: 100%;
+      flex: 1;
+      min-width: 0;
       background: var(--bg3);
       border: 1px solid var(--border);
       border-radius: var(--radius);
@@ -137,6 +141,70 @@
     }
     .search-bar input:focus { border-color: var(--accent); }
     .search-bar input::placeholder { color: var(--text2); }
+
+    /* 只看播放中 */
+    .btn-only-active {
+      flex-shrink: 0;
+      padding: 6px 9px;
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
+      background: var(--bg3);
+      color: var(--text2);
+      font-size: 11px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: all .15s;
+    }
+    .btn-only-active:hover { border-color: var(--green); color: var(--green); }
+    .btn-only-active.active {
+      background: rgba(62,207,110,.16);
+      border-color: var(--green);
+      color: var(--green);
+      font-weight: 600;
+    }
+
+    /* ---- 播放上下文面板 ---- */
+    .pb-panel {
+      padding: 9px 14px;
+      border-bottom: 1px solid var(--border);
+      background: linear-gradient(180deg, rgba(91,110,245,.10), rgba(91,110,245,.015));
+      display: none;
+    }
+    .pb-panel.visible { display: block; }
+    .pb-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .pb-dot {
+      width: 7px; height: 7px; border-radius: 50%;
+      background: var(--text2); flex-shrink: 0;
+    }
+    .pb-panel.live .pb-dot {
+      background: var(--green);
+      animation: pbPulse 1.6s ease-out infinite;
+    }
+    @keyframes pbPulse {
+      0% { box-shadow: 0 0 0 0 rgba(62,207,110,.65); }
+      70% { box-shadow: 0 0 0 6px rgba(62,207,110,0); }
+      100% { box-shadow: 0 0 0 0 rgba(62,207,110,0); }
+    }
+    .pb-title {
+      font-size: 12px; font-weight: 600; color: var(--text);
+      min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .pb-panel.live .pb-title { color: var(--green); }
+    .pb-meta {
+      margin-left: auto; font-size: 11px; color: var(--text2);
+      white-space: nowrap; flex-shrink: 0;
+    }
+    .pb-url {
+      margin-top: 5px; font-size: 11px; color: var(--text2);
+      font-family: ui-monospace, "SF Mono", Consolas, monospace;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      cursor: pointer;
+    }
+    .pb-url:hover { color: var(--accent); }
+    .pb-tip { margin-top: 4px; font-size: 11px; color: var(--text2); line-height: 1.5; }
+    .pb-tip b { color: var(--orange); font-weight: 600; }
+    .pb-actions { display: none; gap: 6px; margin-top: 8px; }
+    .pb-panel.has-target .pb-actions { display: flex; }
 
     /* ---- List ---- */
     .list {
@@ -160,6 +228,20 @@
     }
     .item:last-child { border-bottom: none; }
     .item:hover { background: var(--bg3); }
+    .item.is-hot { background: rgba(62,207,110,.07); }
+    .item.is-hot:hover { background: rgba(62,207,110,.13); }
+
+    /* 活跃度徽标 */
+    .active-badge {
+      border-radius: 3px;
+      padding: 1px 5px;
+      font-size: 10px;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+    .active-badge.hot { background: rgba(62,207,110,.2); color: var(--green); }
+    .active-badge.warm { background: rgba(245,165,66,.18); color: var(--orange); }
+    .active-badge.preload { background: rgba(245,101,101,.16); color: var(--red); }
 
     .type-icon {
       width: 30px;
@@ -321,6 +403,8 @@
       display: block;
       transition: border-color .15s, transform .15s;
     }
+    /* 加载失败时 JS 会设置 hidden，需盖过上面的 display: block */
+    .img-thumb[hidden] { display: none; }
     .img-thumb-wrap:hover .img-thumb {
       border-color: var(--accent);
       transform: scale(1.08);
@@ -492,6 +576,22 @@
 
 <div class="search-bar">
   <input type="text" id="search-input" placeholder="🔍 搜索资源 URL 或文件名..." />
+  <button class="btn-only-active" id="btn-only-active" title="只显示正在播放 / 最近活跃的资源">🔥 只看播放中</button>
+</div>
+
+<div class="pb-panel" id="pb-panel">
+  <div class="pb-row">
+    <span class="pb-dot"></span>
+    <span class="pb-title" id="pb-title">未检测到播放中的媒体</span>
+    <span class="pb-meta" id="pb-meta"></span>
+  </div>
+  <div class="pb-url" id="pb-url" hidden></div>
+  <div class="pb-tip" id="pb-tip" hidden></div>
+  <div class="pb-actions" id="pb-actions">
+    <button class="btn-action btn-dl" id="pb-download">⬇ 下载这个</button>
+    <button class="btn-action btn-inject" id="pb-inject">🎯 注入下载</button>
+    <button class="btn-action btn-copy" id="pb-copy">复制链接</button>
+  </div>
 </div>
 
 <div class="yt-panel" id="yt-panel">
@@ -531,7 +631,7 @@
 
 <div class="footer">
   <span id="status-text">等待嗅探...</span>
-  <span>Media Sniffer v1.3.0</span>
+  <span>Media Sniffer v1.4.0</span>
 </div>
 
 <div id="toast"></div>

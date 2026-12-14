@@ -129,6 +129,202 @@ function ensureExtension(filename, url, mimeType, resourceType) {
 // ======= 资源存储 key: tabId → Map<url, ResourceItem> =======
 const resourceStore = new Map();
 
+// ================= 播放上下文追踪 =================
+// 痛点：纯网络嗅探无法区分"正在播放"和"预加载/下一页"。
+// 方案：content script 上报 DOM 播放状态 → 与网络请求时间线做交叉打分。
+
+const playbackFrames = new Map(); // tabId -> Map<frameId, PlaybackState>
+
+// 活跃度时间窗
+const ACTIVITY = {
+  HOT_MS: 5000,        // 5s 内仍有请求 → 正在拉流
+  WARM_MS: 60000,      // 1min 内 → 近期活跃（可能是缓冲池）
+  STALE_MS: 20000,     // 播放中却 20s 无请求 → 已缓完/预加载
+  FRESH_MS: 6000,      // 播放状态的保鲜期（content 每秒心跳）
+};
+
+function setPlaybackState(tabId, frameId, state) {
+  if (!playbackFrames.has(tabId)) playbackFrames.set(tabId, new Map());
+  playbackFrames.get(tabId).set(frameId, state);
+}
+
+/**
+ * 合并同一 tab 内所有 frame 的播放状态，取"最像主角"的那一个
+ * （iframe 播放器场景：主文档和 iframe 各报一份，取分高的）
+ */
+function getPlayback(tabId) {
+  const frames = playbackFrames.get(tabId);
+  if (!frames || frames.size === 0) {
+    return { playing: false, srcs: [], preloadSrcs: [], updatedAt: 0, score: 0 };
+  }
+  let best = null;
+  const preloadSrcs = new Set();
+  for (const state of frames.values()) {
+    (state.preloadSrcs || []).forEach(u => preloadSrcs.add(u));
+    if (!best || (state.score || 0) > (best.score || 0)) best = state;
+  }
+  return { ...best, preloadSrcs: Array.from(preloadSrcs).slice(0, 60) };
+}
+
+function isPlaybackFresh(pb) {
+  return !!pb && !!pb.playing && (Date.now() - (pb.updatedAt || 0)) < ACTIVITY.FRESH_MS;
+}
+
+function isBlobUrl(url) {
+  return typeof url === 'string' && url.startsWith('blob:');
+}
+
+function pushHit(item, now) {
+  if (!item.hitLog) item.hitLog = [];
+  item.hitLog.push(now);
+  if (item.hitLog.length > 12) item.hitLog.splice(0, item.hitLog.length - 12);
+  const cutoff = now - 60000;
+  item.hitsInLastMin = item.hitLog.filter(t => t >= cutoff).length;
+}
+
+/**
+ * 活跃度分桶：hot（正在拉流）/ warm（近期）/ idle（陈旧）
+ */
+function getActivityBucket(item, pb, now) {
+  const last = item.lastSeen || item.timestamp || 0;
+  const age = now - last;
+  if (isPlaybackFresh(pb) && age <= ACTIVITY.HOT_MS) return 'hot';
+  if (age <= ACTIVITY.WARM_MS) return 'warm';
+  return 'idle';
+}
+
+/**
+ * 核心：给资源打分。分越高越可能是"你正在看的那一个"
+ */
+function scoreResource(item, pb, now) {
+  const playing = isPlaybackFresh(pb);
+  const srcs = (pb && pb.srcs) || [];
+  const age = now - (item.lastSeen || item.timestamp || 0);
+  let score = 0;
+
+  // 1) DOM 精确命中：正在播放的 <video> 的 currentSrc / src
+  if (srcs.length && srcs.some(s => s && (s === item.url || item.url.startsWith(s)))) {
+    score += 1000;
+  }
+  // 2) 播放期间持续有新请求（分片流 / Range 请求的特征）
+  if (playing && age <= ACTIVITY.HOT_MS) score += 220;
+  else if (playing && age <= ACTIVITY.WARM_MS) score += 90;
+  // 3) 请求频次：正在播放的流会不停产生分片请求
+  const hits = item.hitsInLastMin || 0;
+  if (hits >= 2) score += Math.min(36, hits * 6);
+  // 4) 播放期间被请求过
+  if (playing && item.duringPlayback) score += 60;
+  // 5) 主播放列表通常就是目标
+  if (item.type === 'm3u8') score += 40;
+  // 6) 明确被判为预加载（不可见的 video / link[rel=preload]）→ 重罚
+  //    即便它恰好在播放期间被请求，也应该沉到列表底部
+  if (pb && pb.preloadSrcs && pb.preloadSrcs.some(u => u === item.url)) score -= 350;
+  // 7) 播放中却长时间没有新请求 → 已缓冲完成或是预取
+  if (playing && age > ACTIVITY.STALE_MS) score -= 80;
+  // 8) 页面播放中，从来没在播放期间出现过 → 更像预加载
+  if (playing && !item.duringPlayback && age > ACTIVITY.HOT_MS) score -= 40;
+  // 9) 长时间无任何动静
+  if (!playing && age > 120000) score -= 60;
+  // 10) 体积（同分时大文件优先）
+  score += Math.min(20, Math.log10((item.size || 0) + 10) * 4);
+
+  return Math.round(score);
+}
+
+function decorateOne(item, pb, now) {
+  const t = now || Date.now();
+  const preload = !!(pb && pb.preloadSrcs && pb.preloadSrcs.some(u => u === item.url));
+  return {
+    ...item,
+    preload,
+    score: scoreResource(item, pb, t),
+    bucket: getActivityBucket(item, pb, t),
+    ageSec: Math.max(0, Math.round((t - (item.lastSeen || item.timestamp || 0)) / 1000)),
+  };
+}
+
+function decorateAll(tabId, items) {
+  const pb = getPlayback(tabId);
+  const now = Date.now();
+  return items
+    .map(item => decorateOne(item, pb, now))
+    .sort((a, b) => (b.score - a.score) || ((b.size || 0) - (a.size || 0)));
+}
+
+/**
+ * 当前播放目标：播放中时取打分最高的媒体资源
+ */
+function getActiveStream(tabId) {
+  const map = resourceStore.get(tabId);
+  if (!map) return null;
+  const pb = getPlayback(tabId);
+  const now = Date.now();
+  const playing = isPlaybackFresh(pb);
+  let best = null;
+  let hotCount = 0;
+
+  for (const item of map.values()) {
+    if (item.type !== 'video' && item.type !== 'audio' && item.type !== 'm3u8') continue;
+    const bucket = getActivityBucket(item, pb, now);
+    if (bucket === 'hot') hotCount++;
+    const score = scoreResource(item, pb, now);
+    if (!best || score > best.score) {
+      best = {
+        url: item.url,
+        filename: item.filename,
+        type: item.type,
+        size: item.size || 0,
+        mimeType: item.mimeType || '',
+        score,
+        bucket,
+        hits: item.hits || 1,
+        ageSec: Math.max(0, Math.round((now - (item.lastSeen || item.timestamp || 0)) / 1000)),
+        blob: isBlobUrl(item.url),
+      };
+    }
+  }
+
+  if (!best || !playing) hotCount = 0;
+  return { best, hotCount, playing };
+}
+
+/**
+ * 容量控制：单 tab 最多保留 MAX_ITEMS，优先淘汰陈旧且低活跃的
+ */
+const MAX_ITEMS_PER_TAB = 1500;
+function pruneTab(tabResources) {
+  if (tabResources.size <= MAX_ITEMS_PER_TAB) return;
+  const sorted = Array.from(tabResources.entries())
+    .sort((a, b) => (a[1].lastSeen || a[1].timestamp || 0) - (b[1].lastSeen || b[1].timestamp || 0));
+  const removeCount = tabResources.size - MAX_ITEMS_PER_TAB + 200;
+  for (let i = 0; i < removeCount && i < sorted.length; i++) {
+    const [key, item] = sorted[i];
+    if (item.duringPlayback && Date.now() - (item.lastSeen || 0) < ACTIVITY.WARM_MS) continue;
+    tabResources.delete(key);
+  }
+}
+
+function broadcastPlayback(tabId) {
+  const pb = getPlayback(tabId);
+  const active = getActiveStream(tabId);
+  chrome.runtime.sendMessage({
+    action: 'PLAYBACK_UPDATE',
+    tabId,
+    playback: {
+      playing: isPlaybackFresh(pb),
+      blob: !!pb.blob,
+      currentTime: pb.currentTime || 0,
+      duration: pb.duration || 0,
+      fullscreen: !!pb.fullscreen,
+      pip: !!pb.pip,
+      srcs: (pb.srcs || []).slice(0, 5),
+      pageTitle: pb.pageTitle || '',
+    },
+    stream: active ? active.best : null,
+    hotCount: active ? active.hotCount : 0,
+  }).catch(() => {});
+}
+
 /**
  * 从 URL 提取纯路径（去掉 query/hash）用于扩展名判断
  */
@@ -217,19 +413,8 @@ function getResourceKey(url, type) {
   }
 }
 
-function mergeResource(existing, next) {
-  const merged = { ...existing };
-  if (!merged.mimeType && next.mimeType) merged.mimeType = next.mimeType;
-  if ((next.size || 0) > (merged.size || 0)) {
-    merged.size = next.size;
-    merged.url = next.url;
-    merged.filename = next.filename;
-  }
-  return merged;
-}
-
 /**
- * 保存资源到 store
+ * 保存资源到 store —— 同时维护"活跃度"统计（命中次数 / 最近请求时间 / 播放期间命中）
  */
 function saveResource(tabId, url, type, mimeType, size) {
   if (!resourceStore.has(tabId)) {
@@ -237,27 +422,52 @@ function saveResource(tabId, url, type, mimeType, size) {
   }
   const tabResources = resourceStore.get(tabId);
   const key = getResourceKey(url, type);
+  const now = Date.now();
+  const pb = getPlayback(tabId);
+  const playing = isPlaybackFresh(pb);
+
+  const existing = tabResources.get(key);
+  if (existing) {
+    existing.lastSeen = now;
+    existing.hits = (existing.hits || 1) + 1;
+    if (!existing.mimeType && mimeType) existing.mimeType = mimeType;
+    if ((size || 0) > (existing.size || 0)) {
+      existing.size = size;
+      existing.url = url;
+      existing.filename = getFilename(url);
+    }
+    if (playing) {
+      existing.duringPlayback = true;
+      existing.playingHits = (existing.playingHits || 0) + 1;
+      existing.playbackAt = now;
+    }
+    pushHit(existing, now);
+    chrome.runtime.sendMessage({ action: 'RESOURCE_UPDATED', tabId, item: decorateOne(existing, pb, now) }).catch(() => {});
+    return;
+  }
+
   const item = {
     url,
     type,
     mimeType: mimeType || '',
     filename: getFilename(url),
     size: size || 0,
-    timestamp: Date.now(),
-    key
+    timestamp: now,
+    key,
+    hits: 1,
+    lastSeen: now,
+    duringPlayback: playing,
+    playingHits: playing ? 1 : 0,
+    playbackAt: playing ? now : 0,
+    hitLog: [now],
+    hitsInLastMin: 1,
   };
 
-  if (tabResources.has(key)) {
-    const merged = mergeResource(tabResources.get(key), item);
-    tabResources.set(key, merged);
-    chrome.runtime.sendMessage({ action: 'RESOURCE_UPDATED', tabId, item: merged }).catch(() => {});
-    return;
-  }
-
   tabResources.set(key, item);
+  pruneTab(tabResources);
 
   // 通知 popup（如果打开）
-  chrome.runtime.sendMessage({ action: 'NEW_RESOURCE', tabId, item }).catch(() => {});
+  chrome.runtime.sendMessage({ action: 'NEW_RESOURCE', tabId, item: decorateOne(item, pb, now) }).catch(() => {});
 }
 
 // ======= 监听 webRequest =======
@@ -289,8 +499,30 @@ chrome.webRequest.onResponseStarted.addListener(
   ['responseHeaders', 'extraHeaders']
 );
 
-// ======= 监听 content script 上报的 DOM 媒体资源 =======
+// ======= 监听 content script 上报的 DOM 媒体资源 / 播放状态 =======
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  // content script 上报播放状态（每秒心跳）：用来给网络资源做活跃度打分
+  if (message.action === 'PLAYBACK_STATE' && sender.tab) {
+    const tabId = sender.tab.id;
+    const frameId = sender.frameId ?? 0;
+    setPlaybackState(tabId, frameId, {
+      playing: !!message.playing,
+      srcs: Array.isArray(message.srcs) ? message.srcs.filter(Boolean).slice(0, 20) : [],
+      preloadSrcs: Array.isArray(message.preloadSrcs) ? message.preloadSrcs.filter(Boolean).slice(0, 40) : [],
+      blob: !!message.blob,
+      currentTime: Number(message.currentTime) || 0,
+      duration: Number(message.duration) || 0,
+      fullscreen: !!message.fullscreen,
+      pip: !!message.pip,
+      pageTitle: message.pageTitle || '',
+      score: Number(message.score) || 0,
+      updatedAt: Date.now(),
+    });
+    broadcastPlayback(tabId);
+    sendResponse?.({ ok: true });
+    return false;
+  }
+
   if (message.action === 'DOM_RESOURCES' && sender.tab) {
     const tabId = sender.tab.id;
     for (const item of (message.resources || [])) {
@@ -309,7 +541,29 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === 'GET_RESOURCES') {
     const tabId = message.tabId;
     const map = resourceStore.get(tabId);
-    sendResponse(map ? Array.from(map.values()) : []);
+    sendResponse(map ? decorateAll(tabId, Array.from(map.values())) : []);
+    return false;
+  }
+
+  // 播放上下文 + 当前活跃流（popup 轮询）
+  if (message.action === 'GET_PLAYBACK') {
+    const tabId = message.tabId;
+    const pb = getPlayback(tabId);
+    const active = getActiveStream(tabId);
+    sendResponse({
+      playback: {
+        playing: isPlaybackFresh(pb),
+        blob: !!pb.blob,
+        currentTime: pb.currentTime || 0,
+        duration: pb.duration || 0,
+        fullscreen: !!pb.fullscreen,
+        pip: !!pb.pip,
+        srcs: (pb.srcs || []).slice(0, 5),
+        pageTitle: pb.pageTitle || '',
+      },
+      stream: active ? active.best : null,
+      hotCount: active ? active.hotCount : 0,
+    });
     return false;
   }
 
@@ -327,7 +581,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     let resourceType = '';
     const tabMap = resourceStore.get(tabId);
     if (tabMap) {
-      const entry = tabMap.get(url) || Array.from(tabMap.values()).find(item => item.url === url);
+      // key 不是裸 URL（${type}:${origin}${pathname}），必须遍历匹配
+      const entry = Array.from(tabMap.values()).find(item => item.url === url);
       if (entry) {
         mimeType = entry.mimeType || '';
         resourceType = entry.type || '';
@@ -850,12 +1105,14 @@ async function ytTryDubs(task, formatCode) {
 // ======= 标签关闭时清理 =======
 chrome.tabs.onRemoved.addListener((tabId) => {
   resourceStore.delete(tabId);
+  playbackFrames.delete(tabId);
 });
 
 // ======= 标签导航时清理旧资源 =======
 chrome.webNavigation?.onCommitted?.addListener((details) => {
   if (details.frameId === 0) {
     resourceStore.delete(details.tabId);
+    playbackFrames.delete(details.tabId);
   }
 });
 

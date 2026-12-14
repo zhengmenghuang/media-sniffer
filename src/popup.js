@@ -22,6 +22,16 @@ let currentType = 'all';
 let searchQuery = '';
 let currentTabId = null;
 let currentTabUrl = '';
+
+// 播放上下文（识别"当前正在播放"的核心）
+let onlyActive = false;      // 只看播放中
+let playbackInfo = null;     // { playing, blob, currentTime, duration, srcs, ... }
+let activeStream = null;     // 打分最高的活跃媒体资源
+let hotCount = 0;            // 活跃分片数
+let pbTarget = null;         // 面板上"下载这个"指向的目标
+let liveTimer = null;
+let renderSig = '';
+let renderTimer = null;
 const launchParams = new URLSearchParams(window.location.search);
 const isStandaloneWindow = launchParams.get('window') === '1';
 const launchTabId = Number(launchParams.get('tabId') || 0);
@@ -101,6 +111,18 @@ const searchInput = document.getElementById('search-input');
 const toast = document.getElementById('toast');
 const popoutBtn = document.getElementById('btn-popout');
 
+// 播放上下文面板
+const pbPanel = document.getElementById('pb-panel');
+const pbTitle = document.getElementById('pb-title');
+const pbMeta = document.getElementById('pb-meta');
+const pbUrl = document.getElementById('pb-url');
+const pbTip = document.getElementById('pb-tip');
+const pbActions = document.getElementById('pb-actions');
+const pbDownload = document.getElementById('pb-download');
+const pbInject = document.getElementById('pb-inject');
+const pbCopy = document.getElementById('pb-copy');
+const onlyActiveBtn = document.getElementById('btn-only-active');
+
 if (isStandaloneWindow) {
   document.body.classList.add('standalone');
   popoutBtn.hidden = true;
@@ -124,16 +146,24 @@ function formatSize(bytes) {
 }
 
 // ======= 渲染资源列表 =======
+/** 是否是"当前播放目标"（DOM 精确命中 或 播放中仍在新请求，且不是预加载） */
+function isTargetItem(item) {
+  if (item.preload) return false;
+  return item.bucket === 'hot' || (item.score || 0) >= 900;
+}
+
 function renderList() {
   hideImagePreview();
   const filtered = allResources.filter(item => {
     if (currentType !== 'all' && item.type !== currentType) return false;
+    if (onlyActive && !isTargetItem(item)) return false;
     if (searchQuery) {
       const q = searchQuery.toLowerCase();
-      return item.url.toLowerCase().includes(q) || item.filename.toLowerCase().includes(q);
+      return (item.url || '').toLowerCase().includes(q) || (item.filename || '').toLowerCase().includes(q);
     }
     return true;
-  }).sort((a, b) => (b.size || 0) - (a.size || 0));  // 按大小降序：大的排前面
+  // 排序：活跃度分 > 体积（活跃分已包含"是否正在播放"的权重）
+  }).sort((a, b) => (b.score || 0) - (a.score || 0) || (b.size || 0) - (a.size || 0));
 
   // 更新 badge
   totalBadge.textContent = allResources.length;
@@ -143,21 +173,29 @@ function renderList() {
     listContainer.className = 'empty';
     const icon = document.createElement('div');
     icon.className = 'big-icon';
-    icon.textContent = '🔍';
+    icon.textContent = onlyActive ? '🎬' : '🔍';
     const text = document.createElement('p');
     if (allResources.length === 0) {
       text.append('当前页面暂未嗅探到媒体资源');
       text.appendChild(document.createElement('br'));
       text.append('浏览或播放内容后资源将自动出现');
+    } else if (onlyActive) {
+      text.append('没有正在播放的资源');
+      text.appendChild(document.createElement('br'));
+      text.append('开始播放视频后会自动出现');
     } else {
       text.textContent = '没有符合筛选条件的资源';
     }
     listContainer.replaceChildren(icon, text);
-    statusText.textContent = allResources.length === 0 ? '等待嗅探...' : `共 ${allResources.length} 个资源`;
+    statusText.textContent = allResources.length === 0
+      ? '等待嗅探...'
+      : (onlyActive ? `共 ${allResources.length} 个资源 · 无活跃` : `共 ${allResources.length} 个资源`);
     return;
   }
 
-  statusText.textContent = `找到 ${filtered.length} / ${allResources.length} 个资源`;
+  statusText.textContent = hotCount > 0
+    ? `🔥 播放中 · ${hotCount} 个资源活跃 / 共 ${allResources.length} 个`
+    : `找到 ${filtered.length} / ${allResources.length} 个资源`;
   listContainer.className = 'list';
   const fragment = document.createDocumentFragment();
   filtered.forEach(item => fragment.appendChild(createResourceItemElement(item)));
@@ -166,7 +204,8 @@ function renderList() {
 
 function createResourceItemElement(item) {
   const row = document.createElement('div');
-  row.className = 'item';
+  row.className = 'item' + (item.bucket === 'hot' ? ' is-hot' : '');
+  if (item.key) row.dataset.key = item.key;
 
   const typeIcon = document.createElement('div');
   typeIcon.className = `type-icon ${item.type}`;
@@ -183,6 +222,9 @@ function createResourceItemElement(item) {
 
   const meta = document.createElement('div');
   meta.className = 'item-meta';
+
+  const badge = createActivityBadge(item);
+  if (badge) meta.appendChild(badge);
 
   const typeTag = document.createElement('span');
   typeTag.className = `type-tag ${item.type}`;
@@ -211,6 +253,169 @@ function createResourceItemElement(item) {
 
   row.appendChild(createActions(item));
   return row;
+}
+
+/** 活跃度徽标：🔥 播放中 / ⏳ 预加载 / ⏱ 最近活跃 */
+function createActivityBadge(item) {
+  let cls = '';
+  let label = '';
+  if (item.preload) {
+    cls = 'preload';
+    label = '⏳ 预加载';
+  } else if (item.bucket === 'hot') {
+    cls = 'hot';
+    label = '🔥 播放中';
+  } else if ((item.score || 0) <= -100) {
+    cls = 'preload';
+    label = '⏳ 预加载';
+  } else if (typeof item.ageSec === 'number' && item.ageSec <= 60) {
+    cls = 'warm';
+    label = `⏱ ${item.ageSec}s 前`;
+  }
+  if (!label) return null;
+  const badge = document.createElement('span');
+  badge.className = `active-badge ${cls}`;
+  badge.textContent = label;
+  return badge;
+}
+
+function fmtTime(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${String(r).padStart(2, '0')}`;
+}
+
+// ======= 播放上下文面板 =======
+/**
+ * 面板三态：
+ *  1) 播放中 + 有 http(s) src  → 直接锁定，一键下载
+ *  2) 播放中 + 只有 blob:      → MSE 播放器，按"实时分片流量"锁定活跃流
+ *  3) 未播放                   → 展示最近活跃流，提示已按活跃度排序
+ */
+function renderPlayback() {
+  const pb = playbackInfo || {};
+  const playing = !!pb.playing;
+  const directUrl = (pb.srcs || []).find(u => /^https?:\/\//.test(u)) || '';
+  const stream = activeStream;
+
+  // 目标优先级：DOM 精确 src > 活跃流
+  pbTarget = directUrl
+    ? { url: directUrl, filename: filenameOf(directUrl), type: 'video', direct: true }
+    : (stream ? { ...stream, type: stream.type || 'video', direct: false } : null);
+
+  const visible = playing || !!pb.blob || (!!stream && (stream.bucket === 'hot' || stream.ageSec <= 60));
+  pbPanel.classList.toggle('visible', visible);
+  pbPanel.classList.toggle('live', playing);
+  pbPanel.classList.toggle('has-target', !!pbTarget);
+
+  if (!visible) return;
+
+  let title;
+  if (playing) {
+    title = pb.pip ? '画中画播放中' : (pb.fullscreen ? '全屏播放中' : '正在播放');
+    if (pb.duration) title += ` ${fmtTime(pb.currentTime)} / ${fmtTime(pb.duration)}`;
+  } else {
+    title = stream && stream.ageSec <= 60 ? '最近播放（已暂停/结束）' : '未检测到播放';
+  }
+  pbTitle.textContent = title;
+
+  const parts = [];
+  if (hotCount) parts.push(`活跃 ${hotCount}`);
+  if (pbTarget && pbTarget.size) parts.push(formatSize(pbTarget.size));
+  pbMeta.textContent = parts.join(' · ');
+
+  if (pbTarget) {
+    pbUrl.hidden = false;
+    pbUrl.textContent = pbTarget.url;
+    pbUrl.title = pbTarget.url;
+    pbUrl.dataset.url = pbTarget.url;
+  } else {
+    pbUrl.hidden = true;
+    pbUrl.dataset.url = '';
+  }
+
+  if (playing && !directUrl && pb.blob) {
+    pbTip.hidden = false;
+    pbTip.innerHTML = '该播放器使用 <b>MSE/blob</b>，真实地址不在 DOM 里。已按实时分片流量锁定活跃流，上面这条就是当前正在拉取的资源。';
+  } else if (playing && directUrl) {
+    pbTip.hidden = false;
+    pbTip.textContent = '已锁定页面中正在播放的 <video> 的真实地址。';
+  } else {
+    pbTip.hidden = true;
+  }
+
+  // 分片流（HLS/DASH）更适合 ffmpeg 而不是直接下载单条
+  if (pbTarget && pbTarget.type === 'm3u8') {
+    pbDownload.textContent = '📋 复制 M3U8';
+  } else {
+    pbDownload.textContent = '⬇ 下载这个';
+  }
+}
+
+function filenameOf(url) {
+  try {
+    const parts = new URL(url).pathname.split('/').filter(Boolean);
+    return decodeURIComponent(parts[parts.length - 1] || 'media');
+  } catch {
+    return 'media';
+  }
+}
+
+// ======= 实时刷新（活跃度会随时间变化） =======
+function computeRenderSig() {
+  const head = [
+    currentType,
+    searchQuery,
+    onlyActive ? 1 : 0,
+    playbackInfo?.playing ? 1 : 0,
+    playbackInfo?.blob ? 1 : 0,
+    activeStream?.url || '',
+    hotCount,
+    allResources.length,
+  ].join('#');
+  // 只对前 400 条（已按分数排序）做签名，避免几千条时每 1.5s 全量比较
+  const tail = allResources.slice(0, 400)
+    .map(r => `${r.key}|${r.bucket}|${Math.round((r.score || 0) / 50)}|${r.size || 0}`)
+    .join(',');
+  return `${head}#${tail}`;
+}
+
+function scheduleRender(force = false) {
+  clearTimeout(renderTimer);
+  renderTimer = setTimeout(() => {
+    // 面板很轻，每次都刷（播放进度会动）；列表只在内容变化时重建
+    renderPlayback();
+    const sig = computeRenderSig();
+    if (!force && sig === renderSig) return;
+    renderSig = sig;
+    renderList();
+  }, 120);
+}
+
+async function fetchLive() {
+  if (!currentTabId) return;
+  try {
+    const [resources, payload] = await Promise.all([
+      chrome.runtime.sendMessage({ action: 'GET_RESOURCES', tabId: currentTabId }),
+      chrome.runtime.sendMessage({ action: 'GET_PLAYBACK', tabId: currentTabId }),
+    ]);
+    if (Array.isArray(resources)) allResources = resources;
+    if (payload) {
+      playbackInfo = payload.playback || null;
+      activeStream = payload.stream || null;
+      hotCount = payload.hotCount || 0;
+    }
+    scheduleRender();
+  } catch {
+    // extension reload / tab closed：忽略，等下个 tick
+  }
+}
+
+function startLiveRefresh() {
+  if (liveTimer) return;
+  liveTimer = setInterval(fetchLive, 1500);
+  window.addEventListener('unload', () => clearInterval(liveTimer));
 }
 
 function createThumbnail(url) {
@@ -403,7 +608,62 @@ document.querySelectorAll('.tab').forEach(btn => {
 // ======= 搜索 =======
 searchInput.addEventListener('input', (e) => {
   searchQuery = e.target.value.trim();
-  renderList();
+  scheduleRender(true);
+});
+
+// ======= 只看播放中 =======
+onlyActiveBtn.addEventListener('click', () => {
+  onlyActive = !onlyActive;
+  onlyActiveBtn.classList.toggle('active', onlyActive);
+  scheduleRender(true);
+});
+
+// ======= 播放面板操作 =======
+pbDownload.addEventListener('click', () => {
+  if (!pbTarget) return;
+  if (pbTarget.type === 'm3u8') {
+    navigator.clipboard.writeText(pbTarget.url)
+      .then(() => showToast('📋 M3U8 已复制，请用 ffmpeg 下载', 2500))
+      .catch(() => showToast('复制失败', 2000));
+    return;
+  }
+  chrome.runtime.sendMessage({
+    action: 'DOWNLOAD',
+    url: pbTarget.url,
+    filename: pbTarget.filename,
+    tabId: currentTabId,
+  }).then((result) => {
+    showToast(result?.ok ? '✅ 下载已开始' : `下载失败：${result?.error || '未知错误'}`, 2500);
+  }).catch((err) => showToast(`下载失败：${err?.message || '未知错误'}`, 2500));
+});
+
+pbInject.addEventListener('click', () => {
+  if (!pbTarget || !currentTabId) return;
+  pbInject.disabled = true;
+  chrome.runtime.sendMessage({
+    action: 'INJECT_DOWNLOAD',
+    url: pbTarget.url,
+    filename: pbTarget.filename,
+    tabId: currentTabId,
+  }).then((result) => {
+    showToast(result?.ok ? '✅ 注入下载已触发' : `注入失败：${result?.error || '未知错误'}`, 2500);
+  }).catch((err) => {
+    showToast(`下载失败：${err?.message || '未知错误'}`, 2500);
+  }).finally(() => { pbInject.disabled = false; });
+});
+
+pbCopy.addEventListener('click', () => {
+  if (!pbTarget) return;
+  navigator.clipboard.writeText(pbTarget.url)
+    .then(() => showToast('✅ 链接已复制'))
+    .catch(() => showToast('复制失败', 2000));
+});
+
+pbUrl.addEventListener('click', () => {
+  if (!pbTarget) return;
+  navigator.clipboard.writeText(pbTarget.url)
+    .then(() => showToast('✅ 链接已复制'))
+    .catch(() => {});
 });
 
 // ======= 刷新按钮 =======
@@ -421,7 +681,9 @@ document.getElementById('btn-clear').addEventListener('click', () => {
   if (!currentTabId) return;
   chrome.runtime.sendMessage({ action: 'CLEAR_RESOURCES', tabId: currentTabId }).then(() => {
     allResources = [];
-    renderList();
+    activeStream = null;
+    hotCount = 0;
+    scheduleRender(true);
     showToast('🗑 列表已清除');
   });
 });
@@ -486,15 +748,10 @@ function loadResources(rescan = false) {
       resetYtProgress();
     }
 
-    const fetchResources = () => chrome.runtime.sendMessage({ action: 'GET_RESOURCES', tabId: currentTabId })
-      .then(resources => {
-        allResources = resources || [];
-        renderList();
-      })
-      .catch(() => {
-        allResources = [];
-        renderList();
-      });
+    // 实时刷新：活跃度/播放状态会随时间变化
+    startLiveRefresh();
+
+    const fetchResources = () => fetchLive();
 
     if (rescan) {
       chrome.tabs.sendMessage(currentTabId, { action: 'RESCAN_DOM' })
@@ -520,8 +777,8 @@ chrome.runtime.onMessage.addListener((message) => {
       return r.url === message.item.url;
     });
     if (!exists) {
-      allResources.unshift(message.item); // 新资源放顶部
-      renderList();
+      allResources.push(message.item); // 统一由 renderList 按活跃度分排序
+      scheduleRender();
     }
   }
 
@@ -532,8 +789,16 @@ chrome.runtime.onMessage.addListener((message) => {
     });
     if (index !== -1) {
       allResources[index] = message.item;
-      renderList();
+      scheduleRender();
     }
+  }
+
+  // content script 每秒上报的播放状态（心跳广播）
+  if (message.action === 'PLAYBACK_UPDATE' && message.tabId === currentTabId) {
+    playbackInfo = message.playback || null;
+    activeStream = message.stream || null;
+    hotCount = message.hotCount || 0;
+    scheduleRender();
   }
 
   if (message.action === 'YT_DOWNLOAD_STATUS') {

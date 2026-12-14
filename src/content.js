@@ -143,6 +143,7 @@
     extensionContextValid = false;
     observer?.disconnect();
     clearTimeout(tryYouTubeSniff._timer);
+    clearTimeout(playbackTimer);
   }
 
   function reportResources(resources) {
@@ -162,7 +163,160 @@
     if (!extensionContextValid) return;
     reportResources(scanDOM());
     tryYouTubeSniff();
+    reportPlayback(true);
   }
+
+  // ============= 播放上下文采集（识别"当前正在播放"） =============
+  // 只靠网络嗅探分不清"正在看"和"下一个预加载"，这里提供 DOM 侧的真相：
+  //   1) 哪个 <video> 正在播 + 占屏面积 + 是否全屏/画中画
+  //   2) 它的真实 src（含 blob:，MSE 播放器会落到 blob 上）
+  //   3) 哪些媒体元素是"不可见但已加载"→ 大概率是预加载
+
+  const PLAYBACK_TICK_MS = 1000;
+  const PLAYBACK_IDLE_TICK_MS = 5000;
+  let playbackTimer = null;
+  let lastPlaybackSignature = '';
+
+  function isPlayableUrl(url) {
+    return typeof url === 'string' && /^(https?:|blob:|data:)/.test(url);
+  }
+
+  function collectSrcs(el) {
+    const out = [];
+    const push = (u) => {
+      if (isPlayableUrl(u) && !out.includes(u)) out.push(u);
+    };
+    push(el.currentSrc);
+    push(el.src);
+    try {
+      el.querySelectorAll('source').forEach(s => push(s.src));
+    } catch {}
+    return out;
+  }
+
+  /**
+   * 给一个媒体元素算"主角分"：正在播 > 全屏 > 画中画 > 占屏面积
+   */
+  function measureElement(el) {
+    const rect = el.getBoundingClientRect();
+    const visW = Math.max(0, Math.min(rect.right, window.innerWidth) - Math.max(rect.left, 0));
+    const visH = Math.max(0, Math.min(rect.bottom, window.innerHeight) - Math.max(rect.top, 0));
+    const visibleArea = visW * visH;
+    const boxArea = Math.max(0, rect.width) * Math.max(0, rect.height);
+
+    const playing = !el.paused && !el.ended && el.readyState >= 2;
+    const fsEl = document.fullscreenElement;
+    const isFullscreen = !!fsEl && (fsEl === el || (typeof fsEl.contains === 'function' && fsEl.contains(el)));
+    const isPip = document.pictureInPictureElement === el;
+
+    let score = visibleArea / 2000;               // 面积归一（1000×600 ≈ 300 分）
+    if (playing) score += 600;                    // 在播 → 主角候选
+    if (isFullscreen) score += 6000;              // 全屏几乎必然是目标
+    if (isPip) score += 3000;
+    if (boxArea > 0 && visibleArea === 0) score -= 500;   // 完全在视口外
+    if (el.muted && visibleArea < 60000) score -= 150;    // 小面积静音：背景/广告位
+    if (el.currentTime > 0) score += 50;
+    if (el.duration && el.currentTime >= el.duration - 0.4) score -= 300; // 已播完
+
+    return { rect, visibleArea, boxArea, playing, isFullscreen, isPip, score };
+  }
+
+  function collectPlaybackState() {
+    const media = Array.from(document.querySelectorAll('video, audio'));
+    const preloadSrcs = [];
+
+    // <link rel="preload" as="video|audio"> 也是明确的预取信号
+    document.querySelectorAll('link[rel="preload"][as="video"], link[rel="preload"][as="audio"], link[rel="prefetch"][as="video"]')
+      .forEach(link => {
+        const href = link.href;
+        if (isPlayableUrl(href) && preloadSrcs.length < 40) preloadSrcs.push(href);
+      });
+
+    let best = null;
+
+    for (const el of media) {
+      const m = measureElement(el);
+      const srcs = collectSrcs(el);
+
+      // 不可见 + 未播放 + 有 src → 预加载候选（抖音/推荐流的隐藏 video 常这样）
+      if (!m.playing && m.visibleArea < 1 && srcs.length) {
+        srcs.slice(0, 4).forEach(u => { if (preloadSrcs.length < 40) preloadSrcs.push(u); });
+      }
+
+      if (!best || m.score > best.measure.score) {
+        best = { el, measure: m, srcs };
+      }
+    }
+
+    if (!best) {
+      return {
+        playing: false, srcs: [], preloadSrcs: uniqueList(preloadSrcs),
+        blob: false, currentTime: 0, duration: 0,
+        fullscreen: false, pip: false, score: 0,
+      };
+    }
+
+    const { el, measure, srcs } = best;
+    const playing = measure.playing && measure.score > 0;
+
+    return {
+      playing,
+      srcs: playing ? srcs : [],
+      preloadSrcs: uniqueList(preloadSrcs.filter(u => !playing || !srcs.includes(u))),
+      blob: srcs.some(u => u.startsWith('blob:')),
+      currentTime: Number(el.currentTime) || 0,
+      duration: Number(el.duration) || 0,
+      fullscreen: measure.isFullscreen,
+      pip: measure.isPip,
+      score: Math.round(measure.score),
+      pageTitle: (document.title || '').slice(0, 80),
+    };
+  }
+
+  function uniqueList(list) {
+    return Array.from(new Set(list.filter(Boolean))).slice(0, 40);
+  }
+
+  function reportPlayback(force = false) {
+    if (!extensionContextValid) return null;
+    const state = collectPlaybackState();
+
+    // 签名去重：不播放时只在关键信息变化时上报；播放中需要每秒心跳刷新保鲜期
+    const signature = [
+      state.playing ? 1 : 0,
+      state.srcs.join(','),
+      Math.floor(state.currentTime / 5),
+      state.preloadSrcs.length,
+      state.fullscreen ? 1 : 0,
+      state.pip ? 1 : 0,
+    ].join('|');
+
+    if (!force && signature === lastPlaybackSignature && !state.playing) return state;
+    lastPlaybackSignature = signature;
+
+    try {
+      chrome.runtime.sendMessage({ action: 'PLAYBACK_STATE', ...state })
+        .catch((error) => { if (isExtensionContextError(error)) disableContentScript(); });
+    } catch (error) {
+      if (isExtensionContextError(error)) disableContentScript();
+    }
+    return state;
+  }
+
+  function schedulePlaybackTick(delay = PLAYBACK_TICK_MS) {
+    clearTimeout(playbackTimer);
+    playbackTimer = setTimeout(function tick() {
+      if (!extensionContextValid) return;
+      const state = reportPlayback();
+      playbackTimer = setTimeout(tick, (state && state.playing) ? PLAYBACK_TICK_MS : PLAYBACK_IDLE_TICK_MS);
+    }, delay);
+  }
+
+  // 播放/暂停等关键事件立即上报，避免最多 1s 的判定延迟
+  ['play', 'playing', 'pause', 'ended', 'emptied', 'loadedmetadata', 'seeking', 'fullscreenchange', 'enterpictureinpicture', 'leavepictureinpicture']
+    .forEach(evt => {
+      document.addEventListener(evt, () => reportPlayback(true), true);
+    });
 
   // ============= 注入式下载（绕过防盗链）==============
 
@@ -279,6 +433,7 @@
 
     if (message.action === 'RESCAN_DOM') {
       const resources = scanDOM();
+      reportPlayback(true);
       reportResources(resources)
         .then(() => tryYouTubeSniff())
         .then((youtubeCount) => {
@@ -350,4 +505,7 @@
       setTimeout(onPageReady, 800);
     });
   }
+
+  // 启动播放状态轮询（播放中 1s / 空闲 5s）
+  schedulePlaybackTick();
 })();
