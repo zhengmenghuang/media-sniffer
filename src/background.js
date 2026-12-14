@@ -229,10 +229,24 @@ function pushHit(item, now) {
 /**
  * 活跃度分桶：hot（正在拉流）/ warm（近期）/ idle（陈旧）
  */
+/**
+ * 是否就是页面里正在播放的那个媒体元素（currentSrc / src 命中）
+ */
+function isPlaybackTarget(item, pb) {
+  if (!item || !pb) return false;
+  const srcs = pb.srcs || [];
+  return srcs.some(s => s && (s === item.url || item.url.startsWith(s)));
+}
+
 function getActivityBucket(item, pb, now) {
   const last = item.lastSeen || item.timestamp || 0;
   const age = now - last;
-  if (isPlaybackFresh(pb) && age <= ACTIVITY.HOT_MS) return 'hot';
+  if (isPlaybackFresh(pb)) {
+    // 正在播的那个元素，文件往往早就下完了（短片段 / 已缓存），
+    // 没有新请求不代表它不活跃 —— 它就是你要找的东西
+    if (isPlaybackTarget(item, pb)) return 'hot';
+    if (age <= ACTIVITY.HOT_MS) return 'hot';
+  }
   if (age <= ACTIVITY.WARM_MS) return 'warm';
   return 'idle';
 }
@@ -242,14 +256,14 @@ function getActivityBucket(item, pb, now) {
  */
 function scoreResource(item, pb, now, pin) {
   const playing = isPlaybackFresh(pb);
-  const srcs = (pb && pb.srcs) || [];
+  const isTarget = isPlaybackTarget(item, pb);
   const age = now - (item.lastSeen || item.timestamp || 0);
   let score = 0;
 
   // 0) 用户显式指定：右键点过 / 框选过的那一条，直接压过一切启发式信号
   if (pin && isPinned(item, pin)) score += 2000;
   // 1) DOM 精确命中：正在播放的 <video> 的 currentSrc / src
-  if (srcs.length && srcs.some(s => s && (s === item.url || item.url.startsWith(s)))) {
+  if (isTarget) {
     score += 1000;
   }
   // 2) 播放期间持续有新请求（分片流 / Range 请求的特征）
@@ -266,9 +280,10 @@ function scoreResource(item, pb, now, pin) {
   //    即便它恰好在播放期间被请求，也应该沉到列表底部
   if (pb && pb.preloadSrcs && pb.preloadSrcs.some(u => u === item.url)) score -= 350;
   // 7) 播放中却长时间没有新请求 → 已缓冲完成或是预取
-  if (playing && age > ACTIVITY.STALE_MS) score -= 80;
+  //    但"就是正在播的那个"不适用：短片段/已缓存时它本来就不会再发请求
+  if (!isTarget && playing && age > ACTIVITY.STALE_MS) score -= 80;
   // 8) 页面播放中，从来没在播放期间出现过 → 更像预加载
-  if (playing && !item.duringPlayback && age > ACTIVITY.HOT_MS) score -= 40;
+  if (!isTarget && playing && !item.duringPlayback && age > ACTIVITY.HOT_MS) score -= 40;
   // 9) 长时间无任何动静
   if (!playing && age > 120000) score -= 60;
   // 10) 体积（同分时大文件优先）
@@ -525,13 +540,34 @@ function saveResource(tabId, url, type, mimeType, size) {
 }
 
 // ======= 监听 webRequest =======
+/**
+ * 过滤"看着像媒体、其实不是"的响应
+ *
+ * - favicon 每个页面都请求一次，对下载毫无用处
+ * - 服务器拿 text/html / json 回话，说明 URL 后缀在骗人（404 错误页、跳转壳、
+ *   防盗链拦截页）。例外：m3u8 播放列表常被当成 text/plain 返回
+ */
+function isFalsePositive(url, mimeType, resourceType) {
+  const path = getUrlPath(url);
+  if (path === 'favicon.ico' || path.endsWith('/favicon.ico')) return true;
+
+  const mime = (mimeType || '').toLowerCase().split(';')[0].trim();
+  if (!mime) return false;
+  if (resourceType === 'm3u8' || /mpegurl|vnd\.apple/.test(mime)) return false;
+  if (/^(text\/html|text\/xml|application\/(json|xml))/.test(mime)) return true;
+  return false;
+}
+
 chrome.webRequest.onResponseStarted.addListener(
   (details) => {
-    const { tabId, url, responseHeaders, type: reqType } = details;
+    const { tabId, url, responseHeaders, type: reqType, statusCode } = details;
     if (tabId < 0) return; // 忽略扩展自身请求
 
     // 跳过 chrome-extension:// 等
     if (!url.startsWith('http://') && !url.startsWith('https://')) return;
+
+    // 4xx/5xx 响应体是错误页，不是资源本身
+    if (typeof statusCode === 'number' && statusCode >= 400) return;
 
     let mimeType = '';
     let contentLength = 0;
@@ -545,9 +581,10 @@ chrome.webRequest.onResponseStarted.addListener(
     }
 
     const resourceType = detectType(url, mimeType, reqType);
-    if (resourceType) {
-      saveResource(tabId, url, resourceType, mimeType, contentLength);
-    }
+    if (!resourceType) return;
+    if (isFalsePositive(url, mimeType, resourceType)) return;
+
+    saveResource(tabId, url, resourceType, mimeType, contentLength);
   },
   { urls: ['<all_urls>'] },
   ['responseHeaders', 'extraHeaders']

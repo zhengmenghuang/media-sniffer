@@ -2,7 +2,7 @@
 
 > 浏览器媒体资源嗅探与下载插件 — 自动捕获当前页面的视频、音频、图片及 M3U8 流媒体资源
 
-![Chrome](https://img.shields.io/badge/Chrome-MV3-green) ![Firefox](https://img.shields.io/badge/Firefox-MV2-orange) ![版本](https://img.shields.io/badge/版本-1.5.0-blue)
+![Chrome](https://img.shields.io/badge/Chrome-MV3-green) ![Firefox](https://img.shields.io/badge/Firefox-MV2-orange) ![版本](https://img.shields.io/badge/版本-1.5.1-blue)
 
 ---
 
@@ -169,11 +169,26 @@ popup.js（弹窗）
 | M3U8 主播放列表 | +40 |
 | 文件体积（仅作同分时的次要因子） | +4·log10(size) |
 | 出现在 `link[rel=preload]` / 不可见 `<video>` 上 | −350 |
-| 播放中但 20s 无新请求（已缓完 / 预取） | −80 |
-| 播放中却从未在播放期间出现 | −40 |
+| 播放中但 20s 无新请求（已缓完 / 预取） | −80 ※ |
+| 播放中却从未在播放期间出现 | −40 ※ |
+
+※ 两条"无新请求"惩罚对**正在播放的那个元素**不生效：短片段、单次请求就下载完的视频，
+之后本来就不会再发请求，不能因此把它判成冷资源。它的活跃度直接由 `isPlaybackTarget()` 钉在 `hot`。
 
 播放状态由 `isPlaybackFresh()` 保鲜（6s 心跳），暂停/切换/关闭播放器后会自然失效。
 用户指定（pin）单独保鲜 5 分钟，标签关闭或页面导航时清除。
+
+### 会被丢弃的响应
+
+捕获在入库前先过一道 `isFalsePositive()`，避免列表被无意义的请求淹掉：
+
+| 丢弃条件 | 原因 |
+|---|---|
+| `statusCode >= 400` | 响应体是错误页，不是资源 |
+| `text/html`、`application/json`、`text/xml` | URL 后缀在骗人（404 壳、跳转页、防盗链拦截页） |
+| `favicon.ico` | 每个站点都会请求，对下载毫无价值 |
+
+例外：`m3u8` 播放列表常被服务器当 `text/plain` 返回，这类会保留。
 
 ---
 
